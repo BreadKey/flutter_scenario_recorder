@@ -29,13 +29,22 @@ class ScenarioTargetMatcher {
     );
   }
 
+  static final RegExp _zeroWidthFormatChars = RegExp(
+    r'[\u200B\u200C\u200D\u2060\uFEFF]',
+  );
+
+  static String _stripZeroWidth(String input) =>
+      input.replaceAll(_zeroWidthFormatChars, '');
+
   /// 화면에 표시되는 텍스트(정확히 일치 또는 포함)로 타겟 매칭
+  /// - 단어 줄바꿈 방지용 제로폭 문자(`\u200B`, `\u200D`, `\u2060`, `\uFEFF`)를 무시하고 비교한다.
   factory ScenarioTargetMatcher.byText(
     String text, {
     bool contains = false,
     int index = 0,
     bool expandToInteractiveAncestor = true,
   }) {
+    final normalizedQuery = _stripZeroWidth(text);
     return ScenarioTargetMatcher._(
       description: contains ? 'TextContaining("$text")' : 'Text("$text")',
       index: index,
@@ -45,11 +54,16 @@ class ScenarioTargetMatcher {
         if (widget is Text) {
           final data = widget.data ?? widget.textSpan?.toPlainText();
           if (data == null) return false;
-          return contains ? data.contains(text) : data == text;
+          final normalized = _stripZeroWidth(data);
+          return contains
+              ? normalized.contains(normalizedQuery)
+              : normalized == normalizedQuery;
         }
         if (widget is RichText) {
-          final plain = widget.text.toPlainText();
-          return contains ? plain.contains(text) : plain == text;
+          final plain = _stripZeroWidth(widget.text.toPlainText());
+          return contains
+              ? plain.contains(normalizedQuery)
+              : plain == normalizedQuery;
         }
         return false;
       },

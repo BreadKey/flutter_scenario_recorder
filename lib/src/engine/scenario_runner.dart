@@ -59,10 +59,57 @@ class RealTimeScenarioClock extends ScenarioClock {
   }
 }
 
+/// 시나리오 실행 중 타겟 위젯 또는 입력 필드를 찾지 못했을 때 기록되는 진단 정보
+class ScenarioMissedTarget {
+  final int stepIndex;
+  final String stepLabel;
+  final String targetDescription;
+  final String reason;
+  final List<String> visibleTextSamples;
+
+  const ScenarioMissedTarget({
+    required this.stepIndex,
+    required this.stepLabel,
+    required this.targetDescription,
+    required this.reason,
+    this.visibleTextSamples = const [],
+  });
+
+  @override
+  String toString() {
+    final buffer = StringBuffer(
+      'Step ${stepIndex + 1} ("$stepLabel") failed: $reason '
+      '[target: $targetDescription]',
+    );
+    if (visibleTextSamples.isNotEmpty) {
+      buffer.write('\n  Visible texts sample: ${visibleTextSamples.join(' | ')}');
+    }
+    return buffer.toString();
+  }
+}
+
+/// `ScenarioRunner(strict: true)`에서 타겟 매칭 실패 시 즉시 던져지는 예외
+class ScenarioTargetMissException implements Exception {
+  final ScenarioMissedTarget missedTarget;
+
+  const ScenarioTargetMissException(this.missedTarget);
+
+  @override
+  String toString() => 'ScenarioTargetMissException: $missedTarget';
+}
+
 /// 시나리오 실행 상태와 오버레이 렌더링 데이터를 관리하는 컨트롤러
 class ScenarioRunner extends ChangeNotifier {
+  static final RegExp _zeroWidthChars = RegExp(
+    r'[\u200B\u200C\u200D\u2060\uFEFF]',
+  );
+
   final ScenarioTargetResolver _resolver;
   final ScenarioClock _clock;
+
+  /// `true`이면 타겟 위젯이나 `EditableTextState`를 찾지 못한 즉시
+  /// [ScenarioTargetMissException]을 던져 사전 검증(Dry-Run) 단계에서 빠르게 실패시킨다.
+  final bool strict;
 
   BuildContext? _stageContext;
   bool _isRunning = false;
@@ -72,6 +119,9 @@ class ScenarioRunner extends ChangeNotifier {
   /// 현재 진행 중인 스텝 인덱스 및 설명
   int _currentStepIndex = -1;
   String? _currentStepLabel;
+
+  /// 최근 `run()` 실행에서 놓친 타겟 목록
+  final List<ScenarioMissedTarget> _missedTargets = [];
 
   /// 강조(Highlight) 오버레이 상태
   Rect? _activeHighlightRect;
@@ -87,12 +137,15 @@ class ScenarioRunner extends ChangeNotifier {
   ScenarioRunner({
     ScenarioTargetResolver resolver = const ScenarioTargetResolver(),
     ScenarioClock clock = const RealTimeScenarioClock(),
+    this.strict = false,
   }) : _resolver = resolver,
        _clock = clock;
 
   bool get isRunning => _isRunning;
   int get currentStepIndex => _currentStepIndex;
   String? get currentStepLabel => _currentStepLabel;
+  List<ScenarioMissedTarget> get missedTargets =>
+      List.unmodifiable(_missedTargets);
 
   Rect? get activeHighlightRect => _activeHighlightRect;
   HighlightStyle get highlightStyle => _highlightStyle;
@@ -130,6 +183,7 @@ class ScenarioRunner extends ChangeNotifier {
   /// 정의된 `ScenarioStep` 리스트를 순차적으로 재생한다.
   Future<void> run(List<ScenarioStep> steps) async {
     final generation = ++_runGeneration;
+    _missedTargets.clear();
     _isRunning = true;
     notifyListeners();
 
@@ -225,8 +279,68 @@ class ScenarioRunner extends ChangeNotifier {
       }
       await _clock.delay(pollInterval);
     }
-    debugPrint('[ScenarioRunner] Target not found: ${matcher.description}');
+    _recordMissedTarget(
+      targetDescription: matcher.description,
+      reason: 'Target widget not found within ${timeout.inMilliseconds}ms',
+    );
     return null;
+  }
+
+  void _recordMissedTarget({
+    required String targetDescription,
+    required String reason,
+  }) {
+    final samples = _collectVisibleTextSamples();
+    final missed = ScenarioMissedTarget(
+      stepIndex: _currentStepIndex,
+      stepLabel: _currentStepLabel ?? 'Step ${_currentStepIndex + 1}',
+      targetDescription: targetDescription,
+      reason: reason,
+      visibleTextSamples: samples,
+    );
+    _missedTargets.add(missed);
+    debugPrint('[ScenarioRunner] $missed');
+    if (strict) {
+      throw ScenarioTargetMissException(missed);
+    }
+  }
+
+  List<String> _collectVisibleTextSamples({int maxCount = 24}) {
+    final ctx = _stageContext;
+    if (ctx == null || !ctx.mounted) return const [];
+
+    final collected = <String>{};
+    void visit(Element element) {
+      if (collected.length >= maxCount) return;
+      final widget = element.widget;
+      if (widget is Offstage && widget.offstage) return;
+      if (widget is Visibility && !widget.visible) return;
+
+      String? raw;
+      if (widget is Text) {
+        raw = widget.data ?? widget.textSpan?.toPlainText();
+      } else if (widget is RichText) {
+        raw = widget.text.toPlainText();
+      } else if (widget is TextField) {
+        final hint = widget.decoration?.hintText;
+        if (hint != null && hint.isNotEmpty) {
+          raw = '[hint:$hint]';
+        }
+      }
+
+      if (raw != null) {
+        final cleaned = raw.replaceAll(_zeroWidthChars, '').trim();
+        if (cleaned.isNotEmpty) {
+          collected.add(
+            cleaned.length > 40 ? '${cleaned.substring(0, 40)}...' : cleaned,
+          );
+        }
+      }
+      element.visitChildren(visit);
+    }
+
+    ctx.visitChildElements(visit);
+    return collected.toList();
   }
 
   Future<ResolvedScenarioTarget?> _runHighlight({
@@ -400,6 +514,17 @@ class ScenarioRunner extends ChangeNotifier {
       );
       await _clock.delay(const Duration(milliseconds: 120));
     }
+
+    final ctx = _stageContext;
+    if (ctx != null &&
+        ctx.mounted &&
+        _resolver.resolve(ctx, step.target) == null) {
+      _recordMissedTarget(
+        targetDescription: step.target.description,
+        reason:
+            'Scroll target still not visible after ${step.maxAttempts} attempts',
+      );
+    }
   }
 
   Future<void> _performDrag({
@@ -466,8 +591,9 @@ class ScenarioRunner extends ChangeNotifier {
         _resolver.findEditableTextState(resolved.interactiveElement) ??
         _resolver.findEditableTextState(resolved.matchedElement);
     if (editableState == null) {
-      debugPrint(
-        '[ScenarioRunner] EditableTextState not found for ${step.target.description}',
+      _recordMissedTarget(
+        targetDescription: step.target.description,
+        reason: 'EditableTextState not found under matched target',
       );
       return;
     }
