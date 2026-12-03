@@ -220,6 +220,40 @@ void main() {
 }
 ```
 
+### Step 5b: (Optional) Simulate Software Keyboard & `viewInsets`
+
+Headless `RepaintBoundary` capture does not render OS native keyboards automatically. To show a slide-up virtual keyboard (English QWERTY, Korean 2-bulsik, numeric, or decimal keypad) and drive real `MediaQuery.viewInsets` / `Scaffold.resizeToAvoidBottomInset` / `EditableText` auto-scroll in sync with `TextField` focus:
+
+```dart
+final keyboardController = SimulatedKeyboardController()..install();
+addTearDown(() {
+  keyboardController.uninstall();
+  keyboardController.dispose();
+  tester.view.resetViewInsets();
+});
+
+await tester.pumpWidget(
+  ScenarioStage(
+    captureBoundaryKey: boundaryKey,
+    runner: runner,
+    steps: steps,
+    autoStart: false,
+    showPreviewControls: false,
+    child: SimulatedKeyboardOverlay(
+      controller: keyboardController,
+      locale: SimulatedKeyboardLocale.korean, // or .english
+      fontFamily: 'SpoqaHanSansNeo',
+      onInsetChanged: (logicalInset) {
+        tester.view.viewInsets = FakeViewPadding(
+          bottom: logicalInset * pixelRatio,
+        );
+      },
+      child: const MyScenarioApp(),
+    ),
+  ),
+);
+```
+
 ### Step 6: Render Video & Visually Inspect Sample Frames
 
 1. Run the CLI renderer (automatically strips `--use-test-fonts`, `--disable-asset-fonts`, and `--enable-checked-mode` from `flutter_tester` so system fonts & `Apple Color Emoji` render in full color and debug overflow stripes are suppressed):
